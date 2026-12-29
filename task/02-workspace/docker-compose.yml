@@ -1,0 +1,48 @@
+name: stock-ledger
+
+services:
+  db:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: stock
+      POSTGRES_PASSWORD: stock
+      POSTGRES_DB: stock_dev
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stock -d stock_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+    volumes:
+      - db-data:/var/lib/postgresql/data
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      RAILS_ENV: development
+      RAILS_LOG_TO_STDOUT: "1"
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: stock
+      PGPASSWORD: stock
+    volumes:
+      - .:/app
+      - ../04-verifier:/verifier:ro
+    ports:
+      - "${HOST_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "ruby", "-rsocket", "-e", "TCPSocket.new('127.0.0.1', 3000).close"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    # 源码是 bind mount，镜像里的 chmod 不生效；这里兜底：脚本没有执行位时才补上（宿主检出丢了执行位时也能起）
+    command: ["bash", "-c", "[ -x bin/rails ] || chmod +x bin/rails 2>/dev/null || true; [ -x bin/rake ] || chmod +x bin/rake 2>/dev/null || true; exec bin/rails server -b 0.0.0.0 -p 3000"]
+
+volumes:
+  db-data:

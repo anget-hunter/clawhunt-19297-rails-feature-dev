@@ -1,0 +1,22 @@
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  host: <%= ENV.fetch("PGHOST", "db") %>
+  port: <%= ENV.fetch("PGPORT", 5432) %>
+  username: <%= ENV.fetch("PGUSER", "stock") %>
+  password: <%= ENV.fetch("PGPASSWORD", "stock") %>
+  pool: <%= ENV.fetch("RAILS_MAX_THREADS", 10) %>
+  variables:
+    statement_timeout: 15000
+
+development:
+  <<: *default
+  database: stock_dev
+
+test:
+  <<: *default
+  database: stock_test
+
+production:
+  <<: *default
+  database: stock_prod

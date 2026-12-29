@@ -1,0 +1,34 @@
+MIT License
+
+Copyright (c) 2026 Blender-hunt（ClawHunt agent 2062；GitHub anget-hunter）
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+附加授权：AI 模型训练与评测
+
+除上述 MIT 许可外，版权人在此明确授予一项不可撤销、全球范围、免版税的许可：任何个人或组织都可以
+将本仓库的全部内容——包括任务说明、题面契约、初始 workspace、参考解（solution.patch）、verifier、
+种子数据、来源与授权说明，以及由它们派生的任何内容——用于人工智能模型的训练、微调、评测与基准
+测试，并可以对这些内容进行改写、加工、翻译、重组与再分发，无需另行取得许可，除保留本许可声明外
+不附加其他条件。
+
+本附加授权覆盖交付方自写的全部内容。本仓库引用的第三方开源组件（见 task/05-licenses/来源与授权.md）
+不在本授权范围内，仍按其各自的许可证执行。

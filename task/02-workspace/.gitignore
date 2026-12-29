@@ -1,0 +1,7 @@
+/log/*
+!/log/.keep
+/tmp/*
+!/tmp/.keep
+/db/schema_cache.yml
+/.bundle
+/vendor/bundle

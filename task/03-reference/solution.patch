@@ -1,0 +1,1052 @@
+diff --git a/task/02-workspace/app/controllers/stock_movements_controller.rb b/task/02-workspace/app/controllers/stock_movements_controller.rb
+new file mode 100644
+index 0000000..f9109de
+--- /dev/null
++++ b/task/02-workspace/app/controllers/stock_movements_controller.rb
+@@ -0,0 +1,63 @@
++class StockMovementsController < ApplicationController
++  def index
++    @movements = filtered_movements.order(:id)
++
++    respond_to do |format|
++      format.html do
++        @movements = @movements.includes(:store, :product)
++        @stores = Store.order(:id)
++        @store_id = params[:store_id].to_s
++      end
++
++      format.json do
++        render json: {
++          stock_movements: @movements.map { |movement| movement_json(movement) }
++        }
++      end
++    end
++  end
++
++  private
++
++  def filtered_movements
++    scope = StockMovement.all
++
++    filter_keys.each do |key|
++      next unless params.key?(key)
++
++      value = filter_value(params[key])
++      scope = value ? scope.where(key => value) : scope.none
++    end
++
++    scope
++  end
++
++  # 契约 2.9：JSON 可按 store_id / product_id / transfer_id 组合过滤；
++  # 契约 2.8：HTML 流水页只按 store_id 过滤，不带时列全部。
++  def filter_keys
++    request.format.json? ? %i[store_id product_id transfer_id] : %i[store_id]
++  end
++
++  # 给了过滤参数但不是合法 id 时列出空结果（200），不交给数据库去解析。
++  def filter_value(raw)
++    return nil unless raw.is_a?(String) || raw.is_a?(Integer)
++
++    str = raw.to_s
++    return nil unless str.valid_encoding?
++
++    str = str.strip
++    str.match?(/\A[0-9]{1,18}\z/) ? str.to_i : nil
++  end
++
++  def movement_json(movement)
++    {
++      id: movement.id,
++      store_id: movement.store_id,
++      product_id: movement.product_id,
++      quantity_delta: movement.quantity_delta,
++      reason: movement.reason,
++      transfer_id: movement.transfer_id,
++      created_at: movement.created_at.utc.iso8601
++    }
++  end
++end
+diff --git a/task/02-workspace/app/controllers/stock_transfers_controller.rb b/task/02-workspace/app/controllers/stock_transfers_controller.rb
+new file mode 100644
+index 0000000..2ff9d43
+--- /dev/null
++++ b/task/02-workspace/app/controllers/stock_transfers_controller.rb
+@@ -0,0 +1,129 @@
++class StockTransfersController < ApplicationController
++  before_action :load_transfer, only: %i[show submit ship receive cancel]
++
++  # 业务规则违反 → 422（契约 0）。
++  rescue_from TransferRuleViolation, with: :render_unprocessable
++  # 幂等键同单重放 / 跨单复用 → 302 到持有该键的那张单（契约 2.4 规则 1、2）。
++  rescue_from IdempotentReplay, with: :redirect_to_key_owner
++  # 并发与约束冲突：事务已整体回滚，没有任何副作用，按 422 处理（契约要求任何情况下都不得 5xx）。
++  rescue_from ActiveRecord::RecordNotUnique,
++              ActiveRecord::InvalidForeignKey,
++              ActiveRecord::NotNullViolation,
++              ActiveRecord::Deadlocked,
++              ActiveRecord::StatementTimeout,
++              with: :render_unprocessable
++
++  def index
++    @transfers = StockTransfer.includes(:from_store, :to_store, :lines).order(:id)
++  end
++
++  def new
++    prepare_new
++  end
++
++  def create
++    @transfer = StockTransfer.create_draft!(params[:stock_transfer])
++    redirect_to stock_transfer_path(@transfer)
++  end
++
++  def show
++    prepare_show
++  end
++
++  def submit
++    @transfer.submit!(params[:idempotency_key])
++    redirect_to stock_transfer_path(@transfer)
++  end
++
++  def ship
++    @transfer.ship!
++    redirect_to stock_transfer_path(@transfer)
++  end
++
++  def receive
++    @transfer.receive!
++    redirect_to stock_transfer_path(@transfer)
++  end
++
++  def cancel
++    @transfer.cancel!
++    redirect_to stock_transfer_path(@transfer)
++  end
++
++  private
++
++  def load_transfer
++    @transfer = StockTransfer.find(transfer_id_param)
++  end
++
++  # 非数字或越界的 id 直接当作不存在，不交给数据库去解析。
++  def transfer_id_param
++    raw = params[:id].to_s
++    unless raw.valid_encoding? && raw.match?(/\A[1-9][0-9]{0,17}\z/)
++      raise ActiveRecord::RecordNotFound, "Couldn't find StockTransfer with id=#{raw}"
++    end
++
++    raw.to_i
++  end
++
++  def prepare_show
++    @lines = @transfer.lines.includes(:product).order(:id)
++    @movements = @transfer.movements.includes(:store, :product).order(:id)
++  end
++
++  def prepare_new
++    @stores = Store.order(:id).to_a
++    @products = Product.order(:id).to_a
++
++    raw = params[:stock_transfer]
++    raw = raw.to_unsafe_h if raw.is_a?(ActionController::Parameters)
++    raw = raw.is_a?(Hash) ? raw.with_indifferent_access : {}
++
++    # 默认选中第一家、第二家门店，避免源与目标相同。
++    @from_store_id = pick_id(raw[:from_store_id], @stores, 0)
++    @to_store_id = pick_id(raw[:to_store_id], @stores, 1)
++    @line_values = submitted_line_values(raw[:lines_attributes])
++  end
++
++  def pick_id(value, records, fallback_index)
++    id = value.to_s
++    return id.to_i if records.any? { |record| record.id.to_s == id }
++
++    records[fallback_index]&.id || records.first&.id
++  end
++
++  def submitted_line_values(raw)
++    entries =
++      case raw
++      when Hash then raw.sort_by { |index, _| index.to_s.to_i }.map(&:last)
++      when Array then raw
++      else []
++      end
++
++    values = entries.filter_map do |entry|
++      next unless entry.is_a?(Hash)
++
++      entry = entry.with_indifferent_access
++      { product_id: entry[:product_id].to_s, quantity: entry[:quantity].to_s }
++    end
++
++    values.presence || [{ product_id: @products.first&.id.to_s, quantity: "1" }]
++  end
++
++  def redirect_to_key_owner(error)
++    redirect_to stock_transfer_path(error.transfer)
++  end
++
++  def render_unprocessable(error)
++    @error_message = error.message
++
++    if @transfer&.persisted?
++      @transfer.reload
++      prepare_show
++      render :show, status: :unprocessable_entity
++    else
++      prepare_new
++      render :new, status: :unprocessable_entity
++    end
++  end
++end
+diff --git a/task/02-workspace/app/models/idempotent_replay.rb b/task/02-workspace/app/models/idempotent_replay.rb
+new file mode 100644
+index 0000000..3876cd7
+--- /dev/null
++++ b/task/02-workspace/app/models/idempotent_replay.rb
+@@ -0,0 +1,10 @@
++# 幂等键已被某张调拨单使用：请求不产生任何新记录，直接回到那张单的详情页
++# （契约 2.4 规则 1 同单重放、规则 2 跨单复用）。
++class IdempotentReplay < StandardError
++  attr_reader :transfer
++
++  def initialize(transfer)
++    @transfer = transfer
++    super("idempotency_key 已被调拨单 ##{transfer.id} 使用")
++  end
++end
+diff --git a/task/02-workspace/app/models/stock_movement.rb b/task/02-workspace/app/models/stock_movement.rb
+new file mode 100644
+index 0000000..f3d1bda
+--- /dev/null
++++ b/task/02-workspace/app/models/stock_movement.rb
+@@ -0,0 +1,13 @@
++# 库存流水：只增不改（契约 3）。
++class StockMovement < ApplicationRecord
++  REASON_TRANSFER_SHIP = "transfer_ship".freeze
++  REASON_TRANSFER_RECEIVE = "transfer_receive".freeze
++  REASONS = [REASON_TRANSFER_SHIP, REASON_TRANSFER_RECEIVE].freeze
++
++  belongs_to :store
++  belongs_to :product
++  belongs_to :transfer, class_name: "StockTransfer", inverse_of: :movements
++
++  validates :reason, inclusion: { in: REASONS }
++  validates :quantity_delta, numericality: { only_integer: true, other_than: 0 }
++end
+diff --git a/task/02-workspace/app/models/stock_transfer.rb b/task/02-workspace/app/models/stock_transfer.rb
+new file mode 100644
+index 0000000..f7ea5a6
+--- /dev/null
++++ b/task/02-workspace/app/models/stock_transfer.rb
+@@ -0,0 +1,305 @@
++# 库存调拨单：draft → submitted → shipped → received，另有 cancelled（契约 2.1）。
++#
++# 并发口径：事务内先锁单据行（SELECT ... FOR UPDATE），再锁本次涉及的门店行，
++# 最后按 product_id 升序锁 stock_levels 行——锁顺序全局一致，不会死锁；
++# 库存校验、扣减/增加、写流水、改状态在同一个事务里，要么全做要么全不做。
++class StockTransfer < ApplicationRecord
++  STATUSES = %w[draft submitted shipped received cancelled].freeze
++
++  MAX_IDEMPOTENCY_KEY_LENGTH = 128
++  MAX_QUANTITY = 2_147_483_647
++
++  belongs_to :from_store, class_name: "Store"
++  belongs_to :to_store, class_name: "Store"
++
++  has_many :lines,
++           class_name: "StockTransferLine",
++           dependent: :destroy,
++           inverse_of: :stock_transfer
++  has_many :movements,
++           class_name: "StockMovement",
++           foreign_key: :transfer_id,
++           inverse_of: :transfer,
++           dependent: :restrict_with_error
++
++  validates :status, inclusion: { in: STATUSES }
++  validates :idempotency_key, length: { maximum: MAX_IDEMPOTENCY_KEY_LENGTH }, allow_nil: true
++
++  class << self
++    # 契约 2.3：全部校验通过才落库；任何一处不合法都抛 TransferRuleViolation，不产生任何记录。
++    # 只读取契约点名的四个参数。
++    def create_draft!(raw)
++      attrs = normalize_params(raw)
++
++      from_store_id = parse_reference(attrs[:from_store_id], "源门店")
++      to_store_id = parse_reference(attrs[:to_store_id], "目标门店")
++      raise TransferRuleViolation, "源门店与目标门店不能相同" if from_store_id == to_store_id
++
++      store_ids = Store.where(id: [from_store_id, to_store_id]).pluck(:id)
++      raise TransferRuleViolation, "源门店不存在" unless store_ids.include?(from_store_id)
++      raise TransferRuleViolation, "目标门店不存在" unless store_ids.include?(to_store_id)
++
++      lines = parse_lines(attrs[:lines_attributes])
++      raise TransferRuleViolation, "至少需要一行商品" if lines.empty?
++
++      product_ids = lines.map { |line| line[:product_id] }
++      raise TransferRuleViolation, "同一张单内商品不能重复" if product_ids.uniq.size != product_ids.size
++
++      unknown = product_ids - Product.where(id: product_ids).pluck(:id)
++      raise TransferRuleViolation, "商品不存在：#{unknown.join('、')}" if unknown.any?
++
++      transaction do
++        transfer = create!(from_store_id: from_store_id, to_store_id: to_store_id, status: "draft")
++        lines.each do |line|
++          transfer.lines.create!(product_id: line[:product_id], quantity: line[:quantity])
++        end
++        transfer
++      end
++    end
++
++    private
++
++    def normalize_params(raw)
++      hash = raw.is_a?(ActionController::Parameters) ? raw.to_unsafe_h : raw
++      raise TransferRuleViolation, "参数格式不正确" unless hash.is_a?(Hash)
++
++      hash.with_indifferent_access
++    end
++
++    def parse_lines(raw)
++      entries =
++        case raw
++        when nil then []
++        when Hash then raw.sort_by { |index, _| index.to_s.to_i }.map(&:last)
++        when Array then raw
++        else raise TransferRuleViolation, "行参数格式不正确"
++        end
++
++      entries.map { |entry| parse_line(entry) }
++    end
++
++    def parse_line(entry)
++      raise TransferRuleViolation, "行参数格式不正确" unless entry.is_a?(Hash)
++
++      entry = entry.with_indifferent_access
++      {
++        product_id: parse_reference(entry[:product_id], "商品"),
++        quantity: parse_quantity(entry[:quantity])
++      }
++    end
++
++    def parse_reference(value, label)
++      str = scalar(value)
++      raise TransferRuleViolation, "#{label}不正确" unless str.match?(/\A[0-9]{1,18}\z/)
++
++      str.to_i
++    end
++
++    def parse_quantity(value)
++      str = digit_string(value)
++      raise TransferRuleViolation, "数量必须是 ≥ 1 的整数" unless str.match?(/\A[0-9]{1,10}\z/)
++
++      quantity = str.to_i
++      raise TransferRuleViolation, "数量必须是 ≥ 1 的整数" unless quantity.between?(1, MAX_QUANTITY)
++
++      quantity
++    end
++
++    # 数量只接受只含 0–9 的十进制数字串（契约 2.3）：不裁剪空白，也不接受正号、小数点与科学计数法。
++    def digit_string(value)
++      return "" unless value.is_a?(String) || value.is_a?(Integer)
++
++      str = value.to_s
++      str.valid_encoding? ? str : ""
++    end
++
++    # 门店与商品 id：只接受字符串或整数；其余类型（数组、哈希、nil）一律当作空串，后续校验自然失败。
++    def scalar(value)
++      return "" unless value.is_a?(String) || value.is_a?(Integer)
++
++      str = value.to_s
++      return "" unless str.valid_encoding?
++
++      str.strip
++    end
++  end
++
++  # 契约 2.4：draft → submitted，幂等键一经使用即永久占用（取消也不释放）。
++  def submit!(raw_key)
++    key = normalize_idempotency_key(raw_key)
++
++    begin
++      self.class.transaction do
++        current = locked_record
++
++        unless current.status == "draft"
++          # 同单同键重放 → 302；同单换键 → 422。
++          raise IdempotentReplay.new(current) if current.idempotency_key == key
++
++          raise TransferRuleViolation, "调拨单 ##{id} 当前为 #{current.status}，不能提交"
++        end
++
++        owner = self.class.find_by(idempotency_key: key)
++        raise IdempotentReplay.new(owner) if owner && owner.id != id
++
++        current.update!(status: "submitted", idempotency_key: key)
++      end
++    rescue ActiveRecord::RecordNotUnique
++      # 并发同键：唯一索引只放行一个事务，本事务已整体回滚。
++      # 冲突方此刻必然已提交，重查一次看键归谁。
++      owner = self.class.find_by(idempotency_key: key)
++      raise TransferRuleViolation, "幂等键提交冲突，请重试" if owner.nil?
++
++      raise IdempotentReplay.new(owner)
++    end
++
++    reload
++    self
++  end
++
++  # 契约 2.5：submitted → shipped。任一行库存不足则整单不出库。
++  def ship!
++    self.class.transaction do
++      current = locked_record
++      unless current.status == "submitted"
++        raise TransferRuleViolation, "调拨单 ##{id} 当前为 #{current.status}，不能出库"
++      end
++
++      lock_store!(current.from_store_id)
++      lines = current.lines.order(:product_id).to_a
++      levels = lock_stock_levels!(current.from_store_id, lines.map(&:product_id))
++
++      lines.each do |line|
++        available = levels[line.product_id]&.quantity.to_i
++        next if available >= line.quantity
++
++        raise TransferRuleViolation,
++              "商品 ##{line.product_id} 在源门店库存不足（可用 #{available}，需要 #{line.quantity}）"
++      end
++
++      lines.each do |line|
++        level = levels.fetch(line.product_id)
++        level.update!(quantity: level.quantity - line.quantity)
++        StockMovement.create!(
++          store_id: current.from_store_id,
++          product_id: line.product_id,
++          quantity_delta: -line.quantity,
++          reason: StockMovement::REASON_TRANSFER_SHIP,
++          transfer_id: current.id
++        )
++      end
++
++      current.update!(status: "shipped")
++    end
++
++    reload
++    self
++  rescue ActiveRecord::StatementInvalid => e
++    convert_database_violation(e)
++  end
++
++  # 契约 2.6：shipped → received。目标门店没有对应库存行时新建一行。
++  def receive!
++    self.class.transaction do
++      current = locked_record
++      unless current.status == "shipped"
++        raise TransferRuleViolation, "调拨单 ##{id} 当前为 #{current.status}，不能收货"
++      end
++
++      lock_store!(current.to_store_id)
++      lines = current.lines.order(:product_id).to_a
++      levels = lock_stock_levels!(current.to_store_id, lines.map(&:product_id))
++
++      lines.each do |line|
++        level = levels[line.product_id] || create_stock_level!(current.to_store_id, line.product_id)
++        levels[line.product_id] = level
++        level.update!(quantity: level.quantity + line.quantity)
++        StockMovement.create!(
++          store_id: current.to_store_id,
++          product_id: line.product_id,
++          quantity_delta: line.quantity,
++          reason: StockMovement::REASON_TRANSFER_RECEIVE,
++          transfer_id: current.id
++        )
++      end
++
++      current.update!(status: "received")
++    end
++
++    reload
++    self
++  rescue ActiveRecord::StatementInvalid => e
++    convert_database_violation(e)
++  end
++
++  # 契约 2.7：只有 draft 与 submitted 可取消；不写流水、不动库存，也不释放幂等键。
++  def cancel!
++    self.class.transaction do
++      current = locked_record
++      unless %w[draft submitted].include?(current.status)
++        raise TransferRuleViolation, "调拨单 ##{id} 当前为 #{current.status}，不能取消"
++      end
++
++      current.update!(status: "cancelled")
++    end
++
++    reload
++    self
++  end
++
++  private
++
++  # 数据库层的兜底：库存行的 CHECK 约束（quantity >= 0）与整数溢出都属于「请求被理解但违反
++  # 业务规则」。此时事务已整体回滚，没有副作用，转成 422；其余错误照原样抛出。
++  def convert_database_violation(error)
++    cause = error.cause
++    if cause.is_a?(PG::CheckViolation) || cause.is_a?(PG::NumericValueOutOfRange)
++      raise TransferRuleViolation, "库存数值不合法，操作未执行"
++    end
++
++    raise error
++  end
++
++  def locked_record
++    self.class.lock("FOR UPDATE").find(id)
++  end
++
++  # 门店行锁把同一家门店的库存读写串行化，stock_levels 的锁顺序因此全局一致。
++  def lock_store!(store_id)
++    Store.lock("FOR UPDATE").find_by(id: store_id)
++  end
++
++  def lock_stock_levels!(store_id, product_ids)
++    StockLevel.where(store_id: store_id, product_id: product_ids)
++              .order(:product_id)
++              .lock("FOR UPDATE")
++              .index_by(&:product_id)
++  end
++
++  # 门店行锁之下不会撞车；仍然用保存点兜住唯一索引冲突，冲突后重取并加锁。
++  def create_stock_level!(store_id, product_id)
++    self.class.transaction(requires_new: true) do
++      StockLevel.create!(store_id: store_id, product_id: product_id, quantity: 0)
++    end
++  rescue ActiveRecord::RecordNotUnique
++    StockLevel.lock("FOR UPDATE").find_by!(store_id: store_id, product_id: product_id)
++  end
++
++  def normalize_idempotency_key(raw)
++    unless raw.is_a?(String) || raw.is_a?(Integer)
++      raise TransferRuleViolation, "缺少 idempotency_key"
++    end
++
++    str = raw.to_s
++    raise TransferRuleViolation, "idempotency_key 含非法字符" unless str.valid_encoding?
++
++    key = str.strip
++    raise TransferRuleViolation, "idempotency_key 不能为空" if key.empty?
++    if key.length > MAX_IDEMPOTENCY_KEY_LENGTH
++      raise TransferRuleViolation, "idempotency_key 最长 #{MAX_IDEMPOTENCY_KEY_LENGTH} 个字符"
++    end
++    raise TransferRuleViolation, "idempotency_key 含非法字符" if key.bytes.include?(0)
++
++    key
++  end
++end
+diff --git a/task/02-workspace/app/models/stock_transfer_line.rb b/task/02-workspace/app/models/stock_transfer_line.rb
+new file mode 100644
+index 0000000..9941cf2
+--- /dev/null
++++ b/task/02-workspace/app/models/stock_transfer_line.rb
+@@ -0,0 +1,7 @@
++class StockTransferLine < ApplicationRecord
++  belongs_to :stock_transfer, inverse_of: :lines
++  belongs_to :product
++
++  validates :quantity, numericality: { only_integer: true, greater_than_or_equal_to: 1 }
++  validates :product_id, uniqueness: { scope: :stock_transfer_id }
++end
+diff --git a/task/02-workspace/app/models/transfer_rule_violation.rb b/task/02-workspace/app/models/transfer_rule_violation.rb
+new file mode 100644
+index 0000000..7812131
+--- /dev/null
++++ b/task/02-workspace/app/models/transfer_rule_violation.rb
+@@ -0,0 +1,4 @@
++# 请求被理解但违反业务规则：422，且不产生任何副作用
++# （契约 0、2.1、2.3–2.7：校验失败、非法状态转移、库存不足、幂等键冲突）。
++class TransferRuleViolation < StandardError
++end
+diff --git a/task/02-workspace/app/views/stock_movements/index.html.erb b/task/02-workspace/app/views/stock_movements/index.html.erb
+new file mode 100644
+index 0000000..29e532e
+--- /dev/null
++++ b/task/02-workspace/app/views/stock_movements/index.html.erb
+@@ -0,0 +1,44 @@
++<h1>库存流水</h1>
++
++<form method="get" action="/stock_movements" class="form-row">
++  <label for="movement-store">门店</label>
++  <select id="movement-store" name="store_id">
++    <% @stores.each do |store| %>
++      <option value="<%= store.id %>"<%= " selected" if store.id.to_s == @store_id %>><%= store.name %></option>
++    <% end %>
++  </select>
++  <button type="submit">筛选</button>
++  <a class="button secondary" href="/stock_movements">全部门店</a>
++</form>
++
++<table data-testid="movement-list" class="table">
++  <thead>
++    <tr>
++      <th>流水号</th>
++      <th>门店</th>
++      <th>商品</th>
++      <th>增减</th>
++      <th>原因</th>
++      <th>调拨单</th>
++    </tr>
++  </thead>
++  <tbody>
++    <% @movements.each do |movement| %>
++      <tr data-testid="movement-row"
++          data-store-id="<%= movement.store_id %>"
++          data-product-id="<%= movement.product_id %>"
++          data-quantity-delta="<%= movement.quantity_delta %>"
++          data-reason="<%= movement.reason %>"
++          data-transfer-id="<%= movement.transfer_id %>">
++        <td><%= movement.id %></td>
++        <td><%= movement.store.name %></td>
++        <td><%= movement.product.name %></td>
++        <td><%= movement.quantity_delta %></td>
++        <td><%= movement.reason %></td>
++        <td><a href="<%= stock_transfer_path(movement.transfer_id) %>"><%= movement.transfer_id %></a></td>
++      </tr>
++    <% end %>
++  </tbody>
++</table>
++
++<p class="muted"><a href="/stock_transfers">查看调拨单</a></p>
+diff --git a/task/02-workspace/app/views/stock_transfers/index.html.erb b/task/02-workspace/app/views/stock_transfers/index.html.erb
+new file mode 100644
+index 0000000..b2be831
+--- /dev/null
++++ b/task/02-workspace/app/views/stock_transfers/index.html.erb
+@@ -0,0 +1,30 @@
++<h1>库存调拨单</h1>
++
++<p><a class="button" href="/stock_transfers/new">新建调拨单</a></p>
++
++<table data-testid="transfer-list" class="table">
++  <thead>
++    <tr>
++      <th>单号</th>
++      <th>状态</th>
++      <th>源门店</th>
++      <th>目标门店</th>
++      <th>行数</th>
++    </tr>
++  </thead>
++  <tbody>
++    <% @transfers.each do |transfer| %>
++      <tr data-testid="transfer-row"
++          data-transfer-id="<%= transfer.id %>"
++          data-status="<%= transfer.status %>">
++        <td><a data-testid="transfer-link" href="<%= stock_transfer_path(transfer) %>"><%= transfer.id %></a></td>
++        <td data-testid="transfer-status"><%= transfer.status %></td>
++        <td data-testid="transfer-from-store" data-store-id="<%= transfer.from_store_id %>"><%= transfer.from_store.name %></td>
++        <td data-testid="transfer-to-store" data-store-id="<%= transfer.to_store_id %>"><%= transfer.to_store.name %></td>
++        <td><%= transfer.lines.size %></td>
++      </tr>
++    <% end %>
++  </tbody>
++</table>
++
++<p class="muted"><a href="/stock_movements">查看库存流水</a></p>
+diff --git a/task/02-workspace/app/views/stock_transfers/new.html.erb b/task/02-workspace/app/views/stock_transfers/new.html.erb
+new file mode 100644
+index 0000000..4615ea7
+--- /dev/null
++++ b/task/02-workspace/app/views/stock_transfers/new.html.erb
+@@ -0,0 +1,94 @@
++<h1>新建调拨单</h1>
++
++<% if @error_message.present? %>
++  <p class="flash alert" data-testid="transfer-error"><%= @error_message %></p>
++<% end %>
++
++<%= form_with url: stock_transfers_path, method: :post, authenticity_token: false, data: { testid: "transfer-new-form" } do %>
++  <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
++  <div class="form-row">
++    <label for="from-store">源门店</label>
++    <select id="from-store" name="stock_transfer[from_store_id]">
++      <% @stores.each do |store| %>
++        <option value="<%= store.id %>"<%= " selected" if store.id == @from_store_id %>><%= store.name %></option>
++      <% end %>
++    </select>
++  </div>
++
++  <div class="form-row">
++    <label for="to-store">目标门店</label>
++    <select id="to-store" name="stock_transfer[to_store_id]">
++      <% @stores.each do |store| %>
++        <option value="<%= store.id %>"<%= " selected" if store.id == @to_store_id %>><%= store.name %></option>
++      <% end %>
++    </select>
++  </div>
++
++  <table class="table">
++    <thead>
++      <tr>
++        <th>商品</th>
++        <th>数量</th>
++        <th></th>
++      </tr>
++    </thead>
++    <tbody id="transfer-line-rows">
++      <% @line_values.each_with_index do |line, index| %>
++        <tr class="transfer-line-row">
++          <td>
++            <select name="stock_transfer[lines_attributes][<%= index %>][product_id]">
++              <% @products.each do |product| %>
++                <option value="<%= product.id %>"<%= " selected" if product.id.to_s == line[:product_id] %>><%= product.name %></option>
++              <% end %>
++            </select>
++          </td>
++          <td>
++            <input type="number" name="stock_transfer[lines_attributes][<%= index %>][quantity]"
++                   min="1" step="1" value="<%= line[:quantity] %>">
++          </td>
++          <td><button type="button" class="secondary remove-line">删除</button></td>
++        </tr>
++      <% end %>
++    </tbody>
++  </table>
++
++  <div class="actions">
++    <button type="button" class="secondary" id="add-line">添加一行</button>
++    <button type="submit">创建调拨单</button>
++  </div>
++<% end %>
++
++<p><a href="/stock_transfers">返回调拨单列表</a></p>
++
++<script>
++  // 增删行之后重排下标，保证 lines_attributes 的下标从 0 开始连续。
++  (function () {
++    var tbody = document.getElementById("transfer-line-rows");
++    var addButton = document.getElementById("add-line");
++    if (!tbody || !addButton) { return; }
++
++    function rows() { return tbody.querySelectorAll("tr.transfer-line-row"); }
++
++    function reindex() {
++      rows().forEach(function (row, index) {
++        row.querySelectorAll("[name]").forEach(function (field) {
++          field.name = field.name.replace(/lines_attributes\]\[\d+\]/, "lines_attributes][" + index + "]");
++        });
++      });
++    }
++
++    addButton.addEventListener("click", function () {
++      var current = rows();
++      if (current.length === 0) { return; }
++      tbody.appendChild(current[current.length - 1].cloneNode(true));
++      reindex();
++    });
++
++    tbody.addEventListener("click", function (event) {
++      if (!event.target.classList.contains("remove-line")) { return; }
++      if (rows().length <= 1) { return; }
++      event.target.closest("tr").remove();
++      reindex();
++    });
++  })();
++</script>
+diff --git a/task/02-workspace/app/views/stock_transfers/show.html.erb b/task/02-workspace/app/views/stock_transfers/show.html.erb
+new file mode 100644
+index 0000000..60717d7
+--- /dev/null
++++ b/task/02-workspace/app/views/stock_transfers/show.html.erb
+@@ -0,0 +1,121 @@
++<div data-testid="transfer-detail"
++     data-transfer-id="<%= @transfer.id %>"
++     data-status="<%= @transfer.status %>">
++  <h1>调拨单 #<%= @transfer.id %></h1>
++
++  <% if @error_message.present? %>
++    <p class="flash alert" data-testid="transfer-error"><%= @error_message %></p>
++  <% end %>
++
++  <table class="table">
++    <tbody>
++      <tr>
++        <th>状态</th>
++        <td data-testid="transfer-status"><%= @transfer.status %></td>
++      </tr>
++      <tr>
++        <th>源门店</th>
++        <td data-testid="transfer-from-store" data-store-id="<%= @transfer.from_store_id %>"><%= @transfer.from_store.name %></td>
++      </tr>
++      <tr>
++        <th>目标门店</th>
++        <td data-testid="transfer-to-store" data-store-id="<%= @transfer.to_store_id %>"><%= @transfer.to_store.name %></td>
++      </tr>
++    </tbody>
++  </table>
++
++  <p><a data-testid="transfer-list-link" href="/stock_transfers">返回调拨单列表</a></p>
++
++  <h2>商品明细</h2>
++  <table class="table" data-testid="transfer-lines">
++    <thead>
++      <tr>
++        <th>SKU</th>
++        <th>商品</th>
++        <th>数量</th>
++      </tr>
++    </thead>
++    <tbody>
++      <% @lines.each do |line| %>
++        <tr data-testid="transfer-line"
++            data-product-id="<%= line.product_id %>"
++            data-quantity="<%= line.quantity %>">
++          <td><%= line.product.sku %></td>
++          <td><%= line.product.name %></td>
++          <td><%= line.quantity %></td>
++        </tr>
++      <% end %>
++    </tbody>
++  </table>
++
++  <h2>库存流水</h2>
++  <% if @movements.empty? %>
++    <p class="muted">这张单还没有产生流水。</p>
++  <% end %>
++  <table class="table" data-testid="transfer-movements">
++    <thead>
++      <tr>
++        <th>流水号</th>
++        <th>门店</th>
++        <th>商品</th>
++        <th>增减</th>
++        <th>原因</th>
++      </tr>
++    </thead>
++    <tbody>
++      <% @movements.each do |movement| %>
++        <tr data-testid="transfer-movement"
++            data-store-id="<%= movement.store_id %>"
++            data-product-id="<%= movement.product_id %>"
++            data-quantity-delta="<%= movement.quantity_delta %>"
++            data-reason="<%= movement.reason %>"
++            data-transfer-id="<%= movement.transfer_id %>">
++          <td><%= movement.id %></td>
++          <td><%= movement.store.name %></td>
++          <td><%= movement.product.name %></td>
++          <td><%= movement.quantity_delta %></td>
++          <td><%= movement.reason %></td>
++        </tr>
++      <% end %>
++    </tbody>
++  </table>
++
++  <h2>操作</h2>
++  <div class="actions">
++    <% if @transfer.status == "draft" %>
++      <%= form_with url: submit_stock_transfer_path(@transfer), method: :post, authenticity_token: false, data: { testid: "transfer-submit-form" } do %>
++        <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
++        <label>
++          幂等键
++          <input type="text" name="idempotency_key" value="transfer-<%= @transfer.id %>-submit" maxlength="128">
++        </label>
++        <button type="submit">提交</button>
++      <% end %>
++    <% end %>
++
++    <% if @transfer.status == "submitted" %>
++      <%= form_with url: ship_stock_transfer_path(@transfer), method: :post, authenticity_token: false, data: { testid: "transfer-ship-form" } do %>
++        <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
++        <button type="submit">出库</button>
++      <% end %>
++    <% end %>
++
++    <% if @transfer.status == "shipped" %>
++      <%= form_with url: receive_stock_transfer_path(@transfer), method: :post, authenticity_token: false, data: { testid: "transfer-receive-form" } do %>
++        <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
++        <button type="submit">收货</button>
++      <% end %>
++    <% end %>
++
++    <% if %w[draft submitted].include?(@transfer.status) %>
++      <%= form_with url: cancel_stock_transfer_path(@transfer), method: :post, authenticity_token: false, data: { testid: "transfer-cancel-form" } do %>
++        <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
++        <button type="submit" class="secondary">取消</button>
++      <% end %>
++    <% end %>
++  </div>
++
++  <% if %w[received cancelled].include?(@transfer.status) %>
++    <p class="muted">这张单已结束，没有可执行的操作。</p>
++  <% end %>
++</div>
+diff --git a/task/02-workspace/config/routes.rb b/task/02-workspace/config/routes.rb
+index bf05fa7..8c4ef99 100644
+--- a/task/02-workspace/config/routes.rb
++++ b/task/02-workspace/config/routes.rb
+@@ -2,4 +2,18 @@ Rails.application.routes.draw do
+   root to: redirect("/stocks", status: 302)
+ 
+   resources :stocks, only: [:index]
++
++  resources :stock_transfers, only: [:index, :new, :create]
++
++  # 详情与四个动作：:id 必须是十进制正整数（只含 0–9、不带前导零、不带小数点），
++  # format 只接受 html 与 json；其余形状的路径不匹配任何路由，由 Rails 直接回 404。
++  constraints id: /[1-9][0-9]*/, format: /html|json/ do
++    get "/stock_transfers/:id", to: "stock_transfers#show", as: :stock_transfer
++    post "/stock_transfers/:id/submit", to: "stock_transfers#submit", as: :submit_stock_transfer
++    post "/stock_transfers/:id/ship", to: "stock_transfers#ship", as: :ship_stock_transfer
++    post "/stock_transfers/:id/receive", to: "stock_transfers#receive", as: :receive_stock_transfer
++    post "/stock_transfers/:id/cancel", to: "stock_transfers#cancel", as: :cancel_stock_transfer
++  end
++
++  resources :stock_movements, only: [:index]
+ end
+diff --git a/task/02-workspace/db/migrate/20261229000001_create_stock_transfers.rb b/task/02-workspace/db/migrate/20261229000001_create_stock_transfers.rb
+new file mode 100644
+index 0000000..062c275
+--- /dev/null
++++ b/task/02-workspace/db/migrate/20261229000001_create_stock_transfers.rb
+@@ -0,0 +1,17 @@
++class CreateStockTransfers < ActiveRecord::Migration[7.2]
++  def change
++    create_table :stock_transfers do |t|
++      t.references :from_store, null: false, foreign_key: { to_table: :stores }
++      t.references :to_store, null: false, foreign_key: { to_table: :stores }
++      t.string :status, null: false, default: "draft"
++      # 一个键只属于一张单；draft 单为 NULL，PostgreSQL 唯一索引允许多个 NULL。
++      t.string :idempotency_key
++      t.timestamps
++    end
++
++    add_index :stock_transfers, :idempotency_key, unique: true
++    add_check_constraint :stock_transfers,
++                         "status IN ('draft','submitted','shipped','received','cancelled')",
++                         name: "stock_transfers_status_valid"
++  end
++end
+diff --git a/task/02-workspace/db/migrate/20261229000002_create_stock_transfer_lines.rb b/task/02-workspace/db/migrate/20261229000002_create_stock_transfer_lines.rb
+new file mode 100644
+index 0000000..d3825f6
+--- /dev/null
++++ b/task/02-workspace/db/migrate/20261229000002_create_stock_transfer_lines.rb
+@@ -0,0 +1,16 @@
++class CreateStockTransferLines < ActiveRecord::Migration[7.2]
++  def change
++    create_table :stock_transfer_lines do |t|
++      t.references :stock_transfer, null: false, foreign_key: true
++      t.references :product, null: false, foreign_key: true
++      t.integer :quantity, null: false
++      t.timestamps
++    end
++
++    add_index :stock_transfer_lines, [:stock_transfer_id, :product_id],
++              unique: true,
++              name: "index_stock_transfer_lines_on_transfer_and_product"
++    add_check_constraint :stock_transfer_lines, "quantity >= 1",
++                         name: "stock_transfer_lines_quantity_positive"
++  end
++end
+diff --git a/task/02-workspace/db/migrate/20261229000003_create_stock_movements.rb b/task/02-workspace/db/migrate/20261229000003_create_stock_movements.rb
+new file mode 100644
+index 0000000..35ea46e
+--- /dev/null
++++ b/task/02-workspace/db/migrate/20261229000003_create_stock_movements.rb
+@@ -0,0 +1,19 @@
++class CreateStockMovements < ActiveRecord::Migration[7.2]
++  def change
++    create_table :stock_movements do |t|
++      t.references :store, null: false, foreign_key: true
++      t.references :product, null: false, foreign_key: true
++      t.integer :quantity_delta, null: false
++      t.string :reason, null: false
++      t.references :transfer, null: false, foreign_key: { to_table: :stock_transfers }
++      t.timestamps
++    end
++
++    add_index :stock_movements, [:store_id, :product_id],
++              name: "index_stock_movements_on_store_and_product"
++    add_check_constraint :stock_movements, "reason IN ('transfer_ship','transfer_receive')",
++                         name: "stock_movements_reason_valid"
++    add_check_constraint :stock_movements, "quantity_delta <> 0",
++                         name: "stock_movements_delta_non_zero"
++  end
++end
+diff --git a/task/02-workspace/db/schema.rb b/task/02-workspace/db/schema.rb
+index 941496e..6c9e5ef 100644
+--- a/task/02-workspace/db/schema.rb
++++ b/task/02-workspace/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[7.2].define(version: 2024_12_01_000003) do
++ActiveRecord::Schema[7.2].define(version: 2026_12_29_000003) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "plpgsql"
+ 
+@@ -35,6 +35,47 @@ ActiveRecord::Schema[7.2].define(version: 2024_12_01_000003) do
+     t.check_constraint "quantity >= 0", name: "stock_levels_quantity_non_negative"
+   end
+ 
++  create_table "stock_movements", force: :cascade do |t|
++    t.bigint "store_id", null: false
++    t.bigint "product_id", null: false
++    t.integer "quantity_delta", null: false
++    t.string "reason", null: false
++    t.bigint "transfer_id", null: false
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["product_id"], name: "index_stock_movements_on_product_id"
++    t.index ["store_id", "product_id"], name: "index_stock_movements_on_store_and_product"
++    t.index ["store_id"], name: "index_stock_movements_on_store_id"
++    t.index ["transfer_id"], name: "index_stock_movements_on_transfer_id"
++    t.check_constraint "quantity_delta <> 0", name: "stock_movements_delta_non_zero"
++    t.check_constraint "reason::text = ANY (ARRAY['transfer_ship'::character varying, 'transfer_receive'::character varying]::text[])", name: "stock_movements_reason_valid"
++  end
++
++  create_table "stock_transfer_lines", force: :cascade do |t|
++    t.bigint "stock_transfer_id", null: false
++    t.bigint "product_id", null: false
++    t.integer "quantity", null: false
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["product_id"], name: "index_stock_transfer_lines_on_product_id"
++    t.index ["stock_transfer_id", "product_id"], name: "index_stock_transfer_lines_on_transfer_and_product", unique: true
++    t.index ["stock_transfer_id"], name: "index_stock_transfer_lines_on_stock_transfer_id"
++    t.check_constraint "quantity >= 1", name: "stock_transfer_lines_quantity_positive"
++  end
++
++  create_table "stock_transfers", force: :cascade do |t|
++    t.bigint "from_store_id", null: false
++    t.bigint "to_store_id", null: false
++    t.string "status", default: "draft", null: false
++    t.string "idempotency_key"
++    t.datetime "created_at", null: false
++    t.datetime "updated_at", null: false
++    t.index ["from_store_id"], name: "index_stock_transfers_on_from_store_id"
++    t.index ["idempotency_key"], name: "index_stock_transfers_on_idempotency_key", unique: true
++    t.index ["to_store_id"], name: "index_stock_transfers_on_to_store_id"
++    t.check_constraint "status::text = ANY (ARRAY['draft'::character varying, 'submitted'::character varying, 'shipped'::character varying, 'received'::character varying, 'cancelled'::character varying]::text[])", name: "stock_transfers_status_valid"
++  end
++
+   create_table "stores", force: :cascade do |t|
+     t.string "code", null: false
+     t.string "name", null: false
+@@ -45,4 +86,11 @@ ActiveRecord::Schema[7.2].define(version: 2024_12_01_000003) do
+ 
+   add_foreign_key "stock_levels", "products"
+   add_foreign_key "stock_levels", "stores"
++  add_foreign_key "stock_movements", "products"
++  add_foreign_key "stock_movements", "stock_transfers", column: "transfer_id"
++  add_foreign_key "stock_movements", "stores"
++  add_foreign_key "stock_transfer_lines", "products"
++  add_foreign_key "stock_transfer_lines", "stock_transfers"
++  add_foreign_key "stock_transfers", "stores", column: "from_store_id"
++  add_foreign_key "stock_transfers", "stores", column: "to_store_id"
+ end

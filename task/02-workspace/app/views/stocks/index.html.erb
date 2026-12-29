@@ -1,0 +1,24 @@
+<h1>门店库存</h1>
+
+<table data-testid="stock-levels" class="table">
+  <thead>
+    <tr>
+      <th>门店</th>
+      <th>商品</th>
+      <th>库存</th>
+    </tr>
+  </thead>
+  <tbody>
+    <% @stock_levels.each do |level| %>
+      <tr data-testid="stock-level-row"
+          data-store-id="<%= level.store_id %>"
+          data-store-code="<%= level.store.code %>"
+          data-product-id="<%= level.product_id %>"
+          data-product-sku="<%= level.product.sku %>">
+        <td><%= level.store.name %></td>
+        <td><%= level.product.name %></td>
+        <td data-testid="stock-quantity"><%= level.quantity %></td>
+      </tr>
+    <% end %>
+  </tbody>
+</table>
