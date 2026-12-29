@@ -21,7 +21,8 @@ docker compose down -v      # 清库后重跑
 
 | 对象 | 预期 | 实际（`run.sh`） |
 |---|---|---|
-| 参考解 | 通过 | 103 examples, 0 failures，退出码 0；清库重跑三次结果一致 |
+| 参考解 | 通过 | 103 examples, 0 failures，退出码 0；连跑三轮（首轮 + 清库后两次），结果一致 |
+| 参考解，容器网络设为 internal（无外网） | 通过 | 103 examples, 0 failures，退出码 0 |
 | 另一份结构不同的正确实现 | 通过 | 103 examples, 0 failures，退出码 0；清库重跑两次一致 |
 | 空提交（未打补丁的初始 workspace） | 失败 | 103 examples, 99 failures，退出码 1 |
 | 只改测试文件（只在 `02-workspace/spec/` 加测试） | 失败 | 99 failures |
@@ -33,6 +34,8 @@ docker compose down -v      # 清库后重跑
 | 参考解派生：去掉行锁 | 失败 | 2 failures |
 | 参考解派生：跳过状态校验 | 失败 | 6 failures |
 | 参考解派生：去掉幂等键唯一索引 | 失败 | 1 failure |
+
+「internal」一行是把 compose 的默认网络设为 `internal: true`、不发布端口后跑同一条命令；容器内解析外网域名失败，`db:prepare` 与 `run.sh` 照常完成。
 
 「另一份结构不同的正确实现」与参考解分别由两位工程师独立编写：表名与列名不同（`transfer_orders` / `transfer_items` / `inventory_ledger` / `submission_tokens`）、逻辑放在服务对象、用 `UPDATE … WHERE quantity >= ?` 扣库存、模板与路由写法不同。两者互不知道对方的实现，跑的是同一套 verifier。
 
